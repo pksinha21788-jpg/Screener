@@ -106,7 +106,7 @@ def analyse(df, min_angle, max_angle, unit, near_pct):
 
 
 # mode: (interval, period, 45° wala % slope, MA se doori %)
-MODES = {"Swing (1 day)": ("1d", "1y", 0.25, 2.0),
+MODES = {"Swing (1 day)": ("1d", "2y", 0.25, 2.0),
          "Intraday (5 min)": ("5m", "1mo", 0.03, 0.3),
          "Intraday (15 min)": ("15m", "1mo", 0.05, 0.5)}
 
@@ -121,9 +121,44 @@ def fetch(symbols, interval, period):
     return pd.concat(parts, axis=1)
 
 
+def outcome(after, entry, sl, target, intraday_day=None):
+    """Signal ke baad wali candles se result. Ek hi candle me dono lage to SL maante hain."""
+    if intraday_day is not None:
+        after = after[after.index.date == intraday_day]
+    if len(after) == 0:
+        return "Entry ka intezaar" if intraday_day is None else "Entry nahi hua"
+    if after["High"].iloc[0] <= entry:  # agli candle me entry price paar nahi hua
+        return "Entry nahi hua"
+    for high, low in zip(after["High"], after["Low"]):
+        if low <= sl:
+            return "SL hit"
+        if high >= target:
+            return "Target hit"
+    return "Chalu"
+
+
+def history(df, lo, hi, unit, near, intraday, lookback=30, on_date=None):
+    rows = []
+    if on_date:
+        ends = [i + 1 for i, t in enumerate(df.index) if t.date() == on_date and i >= 54]
+    else:
+        ends = range(max(55, len(df) - lookback), len(df) + 1)
+    for end in ends:
+        r = analyse(df.iloc[:end], lo, hi, unit, near)
+        if not r or r["Grade"] != "A: Setup":
+            continue
+        t = r["Candle time"]
+        status = outcome(df.iloc[end:], r["Entry (high ke upar)"], r["Stop loss"],
+                         r["Target (1:2)"], t.date() if intraday else None)
+        rows.append({"Signal time": t.strftime("%d-%m %H:%M" if intraday else "%d-%m-%Y"),
+                     "Status": status, "Entry": r["Entry (high ke upar)"],
+                     "Stop loss": r["Stop loss"], "Target": r["Target (1:2)"]})
+    return rows
+
+
 def main():
     st.set_page_config(page_title="44 MA Swing Screener", layout="wide")
-    st.title("44 MA Screener v6")
+    st.title("44 MA Screener v8")
     st.caption("NSE: chadhta 44 SMA + bullish Hammer / Marubozu")
     section = st.radio("Scan", ["1. F&O Swing", "2. Nifty 500 Swing", "3. Intraday"], horizontal=True)
     if section == "3. Intraday":
@@ -166,6 +201,9 @@ def main():
             st.warning("NSE se poori F&O list nahi aayi. App me pehle se di gayi F&O list scan hogi.")
         text = st.text_area("F&O shares", " ".join(lots) if lots else " ".join(FO_STOCKS.split()),
                             key="list" + str(len(lots)))
+    show_history = st.checkbox("Pichhle signals ka Target / SL result bhi dikhayein")
+    day = st.date_input("Purani date ka data (aaj ke liye khali chhodein)", value=None,
+                        max_value=datetime.now(ZoneInfo("Asia/Kolkata")).date(), format="DD-MM-YYYY")
     if not st.button("Scan karein", type="primary"):
         return
     symbols = sorted(set(text.upper().replace(",", " ").split()))
@@ -177,7 +215,8 @@ def main():
     with st.spinner("Data aa raha hai..."):
         data = fetch(symbols, interval, period)
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
-    rows, failed = [], []
+    rows, failed, past = [], [], []
+    traded = False
     for s in symbols:
         try:
             df = data[s + ".NS"].dropna(subset=["Close"])
@@ -193,6 +232,14 @@ def main():
             if len(df) < 55:
                 failed.append(s)
                 continue
+            if day:
+                traded = traded or bool((df.index.date == day).any())
+                past += [{"Share": s, **x} for x in
+                         history(df, lo, hi, unit, near, interval != "1d", on_date=day)]
+                continue
+            if show_history:
+                past += [{"Share": s, **x}
+                         for x in history(df, lo, hi, unit, near, interval != "1d")]
             r = analyse(df, lo, hi, unit, near)
             if r and interval != "1d" and r["Candle time"].date() != now.date():
                 r = None  # intraday me sirf aaj ke signal
@@ -211,6 +258,19 @@ def main():
                 rows.append({"Share": s, "Naya?": "Haan" if not prev else "Nahi", **r})
         except KeyError:
             failed.append(s)
+    if day:
+        st.subheader(f"{day:%d-%m-%Y}: {len(past)} A setup")
+        if past:
+            h = pd.DataFrame(past)
+            st.write(" | ".join(f"{k}: {v}" for k, v in h["Status"].value_counts().items()))
+            st.dataframe(h, hide_index=True, width="stretch")
+        elif traded:
+            st.info("Is date par koi A setup nahi bana.")
+        else:
+            st.warning("Is date ka data nahi mila: market band tha ya date bahut purani hai.")
+        if failed:
+            st.warning("Data nahi mila: " + ", ".join(failed))
+        return
     a_count = sum(r["Grade"] == "A: Setup" for r in rows)
     st.subheader(f"{a_count} pakke setup ({len(symbols) - len(failed)} scan hue)")
     if rows:
@@ -223,6 +283,16 @@ def main():
         st.download_button("CSV download karein", out.to_csv(index=False), "signals.csv")
     elif len(failed) < len(symbols):
         st.info("Abhi koi setup nahi mila. Intraday signal sirf aaj ki candle se aata hai.")
+    if show_history:
+        st.subheader("Pichhle A setup ka result (aakhri 30 candle)")
+        if past:
+            h = pd.DataFrame(past).iloc[::-1]
+            hit = int((h["Status"] == "Target hit").sum())
+            miss = int((h["Status"] == "SL hit").sum())
+            st.write(f"Target hit: {hit} | SL hit: {miss} | Chalu: {int((h['Status'] == 'Chalu').sum())}")
+            st.dataframe(h, hide_index=True, width="stretch")
+        else:
+            st.info("Pichhli 30 candle me koi A setup nahi mila.")
     if failed:
         st.warning("Data nahi mila: " + ", ".join(failed))
     st.caption("Sirf padhai ke liye, investment salah nahi. Trade se pehle chart check karein.")
