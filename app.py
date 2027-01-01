@@ -9,11 +9,16 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-NIFTY50 = """ADANIENT ADANIPORTS APOLLOHOSP ASIANPAINT AXISBANK BAJAJ-AUTO BAJFINANCE BAJAJFINSV
-BEL BHARTIARTL CIPLA COALINDIA DRREDDY EICHERMOT ETERNAL GRASIM HCLTECH HDFCBANK HDFCLIFE
-HINDALCO HINDUNILVR ICICIBANK ITC INFY INDIGO JSWSTEEL JIOFIN KOTAKBANK LT M&M MARUTI MAXHEALTH
-NTPC NESTLEIND ONGC POWERGRID RELIANCE SBILIFE SHRIRAMFIN SBIN SUNPHARMA TCS TATACONSUM TMPV
-TATASTEEL TECHM TITAN TRENT ULTRACEMCO WIPRO"""
+FO_STOCKS = """360ONE ABB ACUTAAS ADANIENSOL ADANIENT ADANIGREEN ADANIPORTS ADANIPOWER ABCAPITAL ALKEM AMBER AMBUJACEM ANANDRATHI ANGELONE APARINDS APLAPOLLO APOLLOHOSP ASHOKLEY ASIANPAINT ASTRAL ATHERENERG
+AUBANK AUROPHARMA DMART AXISBANK BAJAJ-AUTO BAJFINANCE BAJAJFINSV BANDHANBNK BANKBARODA BANKINDIA MAHABANK BDL BEL BHARATFORG BHEL BPCL BHARTIARTL BIOCON BLUESTARCO BOSCHLTD BRITANNIA BSE CANBK
+CDSL CGPOWER CHOLAFIN CIPLA CUB COALINDIA COCHINSHIP COFORGE COLPAL CAMS CONCOR COROMANDEL CROMPTON CUMMINSIND CUPID DABUR DATAPATTNS DELHIVERY DIVISLAB DIXON DLF DRREDDY EICHERMOT ETERNAL
+FEDERALBNK FORCEMOT FORTIS NYKAA GAIL GVT&D GLENMARK GMRAIRPORT GODFRYPHLP GODREJCP GODREJPROP GRASIM GROWW HAVELLS HBLENGINE HCLTECH HDFCAMC HDFCBANK HDFCLIFE HEROMOTOCO HINDALCO HAL
+HINDPETRO HINDUNILVR HINDZINC POWERINDIA HYUNDAI ICICIBANK ICICIGI IDFCFIRSTB INDIANB INDHOTEL IOC IRFC INDUSTOWER INDUSINDBK NAUKRI INFY INDIGO ITC JINDALSTEL JIOFIN JSWENERGY JSWSTEEL
+JUBLFOOD KALYANKJIL KARURVYSYA KAYNES KEI KFINTECH KOTAKBANK KPITTECH LTF LT LAURUSLABS LENSKART LICHSGFIN LICI LLOYDSME LODHA LTM LUPIN M&M MANAPPURAM MANKIND MARICO MARUTI MFSL MAXHEALTH
+MAZDOCK MOTILALOFS MPHASIS MCX MUTHOOTFIN NATIONALUM NAVINFLUOR NBCC NESTLEIND NHPC NAM-INDIA NMDC NTPC OBEROIRLTY ONGC OIL PAYTM OFSS PAGEIND PATANJALI POLICYBZR PERSISTENT PETRONET PGEL
+PHOENIXLTD PIIND PIDILITIND PNBHOUSING POLYCAB PFC POWERGRID PREMIERENE PRESTIGE PNB RADICO RVNL RBLBANK RECLTD RELIANCE SAGILITY MOTHERSON SBICARD SBILIFE SHREECEM SHRIRAMFIN SIEMENS ENRIN
+SOLARINDS SONACOMS SRF SBIN SAIL SUNPHARMA SUPREMEIND SUZLON SWIGGY SYRMA TCS TATACONSUM TATAELXSI TMPV TATAPOWER TATASTEEL TDPOWERSYS TECHM TITAN TORNTPHARM TRENT TIINDIA TVSMOTOR
+UJJIVANSFB ULTRACEMCO UNIONBANK UNITDSPR UNOMINDA UPL VBL VEDL VMM IDEA VOLTAS WAAREEENER WIPRO WOCKPHARMA YESBANK ZYDUSLIFE"""
 
 
 FO_URL = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
@@ -24,7 +29,7 @@ def parse_lots(text):
     lots = {}
     for row in csv.reader(io.StringIO(text)):
         cells = [x.strip() for x in row]
-        if len(cells) < 3 or cells[1] in INDICES or cells[1].upper() == "SYMBOL":
+        if len(cells) < 3 or cells[1] in INDICES or cells[1].startswith("NIFTY") or cells[1].upper() == "SYMBOL":
             continue
         lot = next((x for x in cells[2:] if x.isdigit()), None)
         if cells[1] and lot:
@@ -40,6 +45,24 @@ def fo_lots():
     if len(lots) < 100:  # galat ya adhoori file
         raise ValueError("F&O list adhoori")
     return lots
+
+
+N500_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv"
+
+
+def parse_n500(text):
+    rows = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
+    return [r["Symbol"].strip() for r in rows if r.get("Symbol")]
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def n500_list():
+    req = urllib.request.Request(N500_URL, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        symbols = parse_n500(r.read().decode("utf-8", "ignore"))
+    if len(symbols) < 400:
+        raise ValueError("Nifty 500 list adhoori")
+    return symbols
 
 
 def candle_type(o, h, l, c):
@@ -59,40 +82,59 @@ def analyse(df, min_angle, max_angle, unit, near_pct):
     if len(df) < 55:
         return None
     ma = df["Close"].rolling(44).mean()
-    # 10 din ka average roz ka % slope, angle me badla hua
     slope = ((ma.iloc[-1] / ma.iloc[-11]) - 1) * 100 / 10
     angle = math.degrees(math.atan(slope / unit))
     o, h, l, c = (float(df[k].iloc[-1]) for k in ["Open", "High", "Low", "Close"])
     m = float(ma.iloc[-1])
-    kind = candle_type(o, h, l, c)
-    touches = l <= m * (1 + near_pct / 100) and c > m
-    if not (kind and touches and min_angle <= angle <= max_angle):
+    # upar jaata MA, hari candle, close MA ke upar
+    if not (min_angle <= angle <= max_angle and c > o and c > m):
         return None
-    return {"Candle time": df.index[-1], "Candle": kind, "Close": round(c, 2),
-            "44 MA": round(m, 2), "Angle": round(angle, 1),
+    # pichhli 3 candle me se kisi ne MA ko chhua ho
+    touched = bool((df["Low"].iloc[-3:] <= ma.iloc[-3:] * (1 + near_pct / 100)).any())
+    kind = candle_type(o, h, l, c)
+    strong = h > l and (c - o) >= 0.6 * (h - l)
+    if touched and (kind or strong):
+        grade, kind = "A: Setup", kind or "Strong green"
+    elif c <= m * 1.05:
+        grade, kind = "B: Watchlist", kind or "Green"
+    else:
+        return None
+    return {"Grade": grade, "Candle time": df.index[-1], "Candle": kind,
+            "Close": round(c, 2), "44 MA": round(m, 2), "Angle": round(angle, 1),
             "Entry (high ke upar)": round(h, 2), "Stop loss": round(l, 2),
             "Target (1:2)": round(h + 2 * (h - l), 2)}
 
 
 # mode: (interval, period, 45° wala % slope, MA se doori %)
 MODES = {"Swing (1 day)": ("1d", "1y", 0.25, 2.0),
-         "Intraday (5 min)": ("5m", "1mo", 0.03, 0.3)}
+         "Intraday (5 min)": ("5m", "1mo", 0.03, 0.3),
+         "Intraday (15 min)": ("15m", "1mo", 0.05, 0.5)}
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch(symbols, interval, period):
-    return yf.download([s + ".NS" for s in symbols], period=period, interval=interval,
-                       group_by="ticker", auto_adjust=False, progress=False)
+    tickers = [s + ".NS" for s in symbols]
+    # 100-100 ke batch me, taaki Yahoo block kam kare
+    parts = [yf.download(tickers[i:i + 100], period=period, interval=interval,
+                         group_by="ticker", auto_adjust=False, progress=False)
+             for i in range(0, len(tickers), 100)]
+    return pd.concat(parts, axis=1)
 
 
 def main():
     st.set_page_config(page_title="44 MA Swing Screener", layout="wide")
-    st.title("44 MA Screener")
+    st.title("44 MA Screener v5")
     st.caption("NSE: chadhta 44 SMA + bullish Hammer / Marubozu")
-    mode = st.radio("Trading type", list(MODES), horizontal=True)
+    section = st.radio("Scan", ["1. F&O Swing", "2. Nifty 500 Swing", "3. Intraday"], horizontal=True)
+    if section == "3. Intraday":
+        mode = st.radio("Time frame", ["Intraday (5 min)", "Intraday (15 min)"], horizontal=True)
+        universe = st.radio("Share list", ["F&O stocks", "Nifty 500"], horizontal=True)
+    else:
+        mode = "Swing (1 day)"
+        universe = "Nifty 500" if "Nifty 500" in section else "F&O stocks"
     interval, period, unit_default, near_default = MODES[mode]
     with st.sidebar:
-        lo, hi = st.slider("44 MA ka angle (degree)", 0, 80, (30, 60))
+        lo, hi = st.slider("44 MA ka angle (degree)", 0, 80, (10, 60))
         unit = st.number_input("45° = har candle par kitna % MA badhe", 0.005, 2.0, unit_default,
                                0.005, format="%.3f", key="unit" + interval)
         near = st.slider("Candle ka low MA se kitna paas (%)", 0.0, 5.0, near_default, 0.1,
@@ -101,19 +143,33 @@ def main():
         lots = fo_lots()
     except Exception:
         lots = {}
-    up = st.file_uploader("F&O list (fo_mktlots.csv), auto load na ho to", type="csv")
-    if up:
-        lots = parse_lots(up.getvalue().decode("utf-8", "ignore")) or lots
-    if lots:
-        st.success(f"{len(lots)} F&O stocks load hue")
+    if universe == "Nifty 500":
+        try:
+            names = n500_list()
+        except Exception:
+            names = []
+        up = st.file_uploader("ind_nifty500list.csv, auto load na ho to", type="csv", key="n500")
+        if up:
+            names = parse_n500(up.getvalue().decode("utf-8", "ignore")) or names
+        if names:
+            st.success(f"{len(names)} Nifty 500 shares load hue")
+        else:
+            st.warning("Nifty 500 list load nahi hui. NSE se CSV download karke upload karein.")
+        text = st.text_area("Nifty 500 shares", " ".join(names), key="n500list" + str(len(names)))
     else:
-        st.warning("NSE se poori F&O list nahi aayi. Abhi sirf Nifty 50 (F&O) scan hoga.")
-    text = st.text_area("F&O shares", " ".join(lots) if lots else NIFTY50,
-                        key="list" + str(len(lots)))
+        up = st.file_uploader("F&O list (fo_mktlots.csv), auto load na ho to", type="csv")
+        if up:
+            lots = parse_lots(up.getvalue().decode("utf-8", "ignore")) or lots
+        if lots:
+            st.success(f"{len(lots)} F&O stocks load hue")
+        else:
+            st.warning("NSE se poori F&O list nahi aayi. App me pehle se di gayi F&O list scan hogi.")
+        text = st.text_area("F&O shares", " ".join(lots) if lots else " ".join(FO_STOCKS.split()),
+                            key="list" + str(len(lots)))
     if not st.button("Scan karein", type="primary"):
         return
     symbols = sorted(set(text.upper().replace(",", " ").split()))
-    if lots:
+    if lots and universe == "F&O stocks":
         symbols = [s for s in symbols if s in lots]  # sirf F&O
     if not symbols:
         st.warning("Kam se kam ek symbol likhein.")
@@ -133,12 +189,12 @@ def main():
                 if df.index.tz is None:
                     df.index = df.index.tz_localize("UTC")
                 df.index = df.index.tz_convert("Asia/Kolkata")
-                df = df[df.index + timedelta(minutes=5) <= now]
+                df = df[df.index + timedelta(minutes=int(interval[:-1])) <= now]
             if len(df) < 55:
                 failed.append(s)
                 continue
             r = analyse(df, lo, hi, unit, near)
-            if r and interval == "5m" and r["Candle time"].date() != now.date():
+            if r and interval != "1d" and r["Candle time"].date() != now.date():
                 r = None  # intraday me sirf aaj ke signal
             if r:
                 r["Candle time"] = r["Candle time"].strftime("%d-%m-%Y" if interval == "1d" else "%d-%m %H:%M")
@@ -148,13 +204,18 @@ def main():
                     r["Lot size"] = lot
                     r["SL par nuksaan / future lot (Rs)"] = round(
                         (r["Entry (high ke upar)"] - r["Stop loss"]) * lot)
-                rows.append({"Share": s, **r})
+                prev = analyse(df.iloc[:-1], lo, hi, unit, near)
+                rows.append({"Share": s, "Naya?": "Haan" if not prev else "Nahi", **r})
         except KeyError:
             failed.append(s)
-    st.subheader(f"{len(rows)} share mile ({len(symbols) - len(failed)} scan hue)")
+    a_count = sum(r["Grade"] == "A: Setup" for r in rows)
+    st.subheader(f"{a_count} pakke setup ({len(symbols) - len(failed)} scan hue)")
     if rows:
-        out = pd.DataFrame(rows).sort_values("Angle", ascending=False)
-        st.dataframe(out, hide_index=True, use_container_width=True)
+        out = pd.DataFrame(rows).sort_values(["Grade", "Naya?", "Angle"],
+                                             ascending=[True, True, False])
+        # saare A setup, aur 10 poore karne ke liye B watchlist
+        out = out.head(max(10, int((out["Grade"] == "A: Setup").sum())))
+        st.dataframe(out, hide_index=True, width="stretch")
         st.download_button("CSV download karein", out.to_csv(index=False), "signals.csv")
     elif len(failed) < len(symbols):
         st.info("Abhi koi setup nahi mila. Intraday signal sirf aaj ki candle se aata hai.")
