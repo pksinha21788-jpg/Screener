@@ -123,7 +123,7 @@ def fetch(symbols, interval, period):
 
 def main():
     st.set_page_config(page_title="44 MA Swing Screener", layout="wide")
-    st.title("44 MA Screener v5")
+    st.title("44 MA Screener v6")
     st.caption("NSE: chadhta 44 SMA + bullish Hammer / Marubozu")
     section = st.radio("Scan", ["1. F&O Swing", "2. Nifty 500 Swing", "3. Intraday"], horizontal=True)
     if section == "3. Intraday":
@@ -205,6 +205,9 @@ def main():
                     r["SL par nuksaan / future lot (Rs)"] = round(
                         (r["Entry (high ke upar)"] - r["Stop loss"]) * lot)
                 prev = analyse(df.iloc[:-1], lo, hi, unit, near)
+                tv = {"1d": "D", "5m": "5", "15m": "15"}[interval]
+                code = s.replace("&", "_").replace("-", "_")
+                r = {"Chart": f"https://www.tradingview.com/chart/?symbol=NSE:{code}&interval={tv}", **r}
                 rows.append({"Share": s, "Naya?": "Haan" if not prev else "Nahi", **r})
         except KeyError:
             failed.append(s)
@@ -215,7 +218,8 @@ def main():
                                              ascending=[True, True, False])
         # saare A setup, aur 10 poore karne ke liye B watchlist
         out = out.head(max(10, int((out["Grade"] == "A: Setup").sum())))
-        st.dataframe(out, hide_index=True, width="stretch")
+        st.dataframe(out, hide_index=True, width="stretch",
+                     column_config={"Chart": st.column_config.LinkColumn("TradingView", display_text="Chart kholein")})
         st.download_button("CSV download karein", out.to_csv(index=False), "signals.csv")
     elif len(failed) < len(symbols):
         st.info("Abhi koi setup nahi mila. Intraday signal sirf aaj ki candle se aata hai.")
