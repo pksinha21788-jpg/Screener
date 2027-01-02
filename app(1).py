@@ -156,12 +156,51 @@ def history(df, lo, hi, unit, near, intraday, lookback=30, on_date=None):
     return rows
 
 
+def swing_high(daily, wing=3):
+    """Aakhri confirmed daily swing high: dono taraf ki `wing` candle se ooncha."""
+    highs = daily["High"].tolist()
+    for i in range(len(highs) - wing - 1, wing - 1, -1):
+        if highs[i] > max(highs[i - wing:i]) and highs[i] >= max(highs[i + 1:i + wing + 1]):
+            return float(highs[i])
+    return None
+
+
+def pdh_breakout(intra, daily, day, min_cr):
+    today = intra[intra.index.date == day]
+    prev = daily[daily.index.date < day].dropna(subset=["High"])
+    if len(today) == 0 or len(prev) < 10:
+        return None
+    first = today.iloc[0]
+    if (today.index[0].hour, today.index[0].minute) != (9, 15):
+        return None
+    close, high, low = float(first["Close"]), float(first["High"]), float(first["Low"])
+    pdh, swing = float(prev["High"].iloc[-1]), swing_high(prev)
+    crore = close * float(first["Volume"]) / 1e7  # lagbhag traded value
+    if swing is None or not (close > pdh and close > swing and crore >= min_cr):
+        return None
+    entry, target = round(high, 2), round(high + 2 * (high - low), 2)
+    after = today.iloc[1:]
+    above = (after["High"] > entry).to_numpy()
+    if above.any():
+        status = outcome(after.iloc[above.argmax():], entry, round(low, 2), target, day)
+    else:
+        status = "Entry abhi nahi hua"
+    return {"Value (Cr)": round(crore, 1), "Close": round(close, 2), "PDH": round(pdh, 2),
+            "Swing high": round(swing, 2), "Entry": entry, "Stop loss": round(low, 2),
+            "Target (1:2)": target, "Status": status}
+
+
 def main():
     st.set_page_config(page_title="44 MA Swing Screener", layout="wide")
-    st.title("44 MA Screener v8")
+    st.title("44 MA Screener v9")
     st.caption("NSE: chadhta 44 SMA + bullish Hammer / Marubozu")
-    section = st.radio("Scan", ["1. F&O Swing", "2. Nifty 500 Swing", "3. Intraday"], horizontal=True)
-    if section == "3. Intraday":
+    section = st.radio("Scan", ["1. F&O Swing", "2. Nifty 500 Swing", "3. Intraday", "4. PDH Breakout"], horizontal=True)
+    if section == "4. PDH Breakout":
+        st.caption("Pehli 15 min candle: PDH aur daily swing high ke upar close + badi traded value")
+        mode = "Intraday (15 min)"
+        universe = st.radio("Share list", ["F&O stocks", "Nifty 500"], horizontal=True)
+        min_cr = st.number_input("Pehli candle ki kam se kam value (crore Rs)", 1.0, 500.0, 15.0, 1.0)
+    elif section == "3. Intraday":
         mode = st.radio("Time frame", ["Intraday (5 min)", "Intraday (15 min)"], horizontal=True)
         universe = st.radio("Share list", ["F&O stocks", "Nifty 500"], horizontal=True)
     else:
@@ -215,6 +254,43 @@ def main():
     with st.spinner("Data aa raha hai..."):
         data = fetch(symbols, interval, period)
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    if section == "4. PDH Breakout":
+        with st.spinner("Daily data aa raha hai..."):
+            daily = fetch(symbols, "1d", "2y")
+        frames = {}
+        for s in symbols:
+            try:
+                df = data[s + ".NS"].dropna(subset=["Close"])
+                if df.index.tz is None:
+                    df.index = df.index.tz_localize("UTC")
+                df.index = df.index.tz_convert("Asia/Kolkata")
+                df = df[df.index + timedelta(minutes=15) <= now]
+                if len(df):
+                    frames[s] = df
+            except KeyError:
+                pass
+        if not frames:
+            st.warning("Data nahi mila. Thodi der baad scan karein.")
+            return
+        on = day or max(f.index[-1].date() for f in frames.values())
+        found = []
+        for s, df in frames.items():
+            try:
+                r = pdh_breakout(df, daily[s + ".NS"], on, min_cr)
+            except KeyError:
+                continue
+            if r:
+                found.append({"Share": s, "Chart": "https://www.tradingview.com/chart/?symbol=NSE:"
+                              + s.replace("&", "_").replace("-", "_") + "&interval=15", **r})
+        st.subheader(f"{on:%d-%m-%Y}: {len(found)} breakout ({len(frames)} scan hue)")
+        if found:
+            st.dataframe(pd.DataFrame(found).sort_values("Value (Cr)", ascending=False),
+                         hide_index=True, width="stretch",
+                         column_config={"Chart": st.column_config.LinkColumn(
+                             "TradingView", display_text="Chart kholein")})
+        else:
+            st.info("Is din koi share teeno rule par khara nahi utra.")
+        return
     rows, failed, past = [], [], []
     traded = False
     for s in symbols:
